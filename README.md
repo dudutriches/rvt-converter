@@ -21,7 +21,7 @@ Arraste o `.rfa` ou o `.rvt` sobre o `Conversor2023.exe` e pronto: ao lado do or
 
 ## Download e uso
 
-1. **[⬇ Baixar o Conversor2023.exe](https://github.com/leonardomarinhocortes-code/revit-2023-converter/releases/latest/download/Conversor2023.exe)** (ou o botão verde **Code → Download ZIP**, que traz só o executável).
+1. **[⬇ Baixar o Conversor2023.exe](https://github.com/leonardomarinhocortes-code/rvt-converter/releases/latest/download/Conversor2023.exe)** (ou o botão verde **Code → Download ZIP**, que traz só o executável).
 2. Arraste uma ou mais famílias (`.rfa`), projetos (`.rvt`) ou pastas sobre ele.
 
 ```

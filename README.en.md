@@ -21,7 +21,7 @@ Drag the `.rfa` or `.rvt` onto `Conversor2023.exe` and you are done: the 2023 ve
 
 ## Download and use
 
-1. **[⬇ Download Conversor2023.exe](https://github.com/leonardomarinhocortes-code/revit-2023-converter/releases/latest/download/Conversor2023.exe)** (or the green **Code → Download ZIP** button, which contains only the executable).
+1. **[⬇ Download Conversor2023.exe](https://github.com/leonardomarinhocortes-code/rvt-converter/releases/latest/download/Conversor2023.exe)** (or the green **Code → Download ZIP** button, which contains only the executable).
 2. Drag one or more families (`.rfa`), projects (`.rvt`) or folders onto it.
 
 ```
