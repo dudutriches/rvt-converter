@@ -1,0 +1,37 @@
+# Lista do que entra no repositório: tudo fica de fora, menos os arquivos abaixo.
+# Assim projetos de clientes, famílias de terceiros e arquivos convertidos (projetos/, saida/, amostras/)
+# nunca entram por engano.
+*
+!.gitignore
+!README.md
+!README.en.md
+!.gitattributes
+!Conversor2023.exe
+!LICENSE
+!FORMATO.md
+!requirements.txt
+
+!app.py
+!gerar_exe.ps1
+!conversor.py
+!converte.py
+!regras.py
+!objeto.py
+!esquema.py
+!particao.py
+!rfa_io.py
+!catalogo.py
+!catalogo_2023.json
+!conhecidos_2024.json
+!lote.py
+!comparar.py
+
+!revit_teste/
+revit_teste/*
+!revit_teste/rodar.sh
+!revit_teste/abrir_no_revit.py
+!revit_teste/dump_api.py
+!revit_teste/ciclar_tipos.py
+!revit_teste/tabelas_familia.py
+!revit_teste/extrair_familias.py
+!revit_teste/recarregar_familia.py
