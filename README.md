@@ -8,6 +8,8 @@ Arraste o `.rfa` ou o `.rvt` sobre o `Conversor2023.exe` e pronto: ao lado do or
   conectores MEP, materiais, vistas, folhas, tabelas e etiquetas vão junto.
 - O original nunca é alterado, e o resultado é conferido antes de terminar.
 
+Para ver o funcionamento, assista ao vídeo: https://youtu.be/IaM9R3WdR4I
+
 | Arquivo | Tempo |
 |---|---|
 | Família | poucos segundos |

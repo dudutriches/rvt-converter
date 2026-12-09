@@ -8,6 +8,8 @@ Drag the `.rfa` or `.rvt` onto `Conversor2023.exe` and you are done: the 2023 ve
   connectors, materials, views, sheets, schedules and tags all come along.
 - The original is never modified, and the result is checked before the program finishes.
 
+To see it in action, watch the video (in Portuguese): https://youtu.be/IaM9R3WdR4I
+
 | File | Time |
 |---|---|
 | Family | a few seconds |
