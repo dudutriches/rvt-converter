@@ -8,12 +8,11 @@ Arraste o `.rfa` ou o `.rvt` sobre o `Conversor2023.exe` e pronto: ao lado do or
   conectores MEP, materiais, vistas, folhas, tabelas e etiquetas vão junto.
 - O original nunca é alterado, e o resultado é conferido antes de terminar.
 
-| Caso real | Tamanho | Tempo |
-|---|---|---|
-| Família MEP: caixa de gordura (Revit 2024) | 2,4 MB | 7 s |
-| Projeto de exemplo da Autodesk (Revit 2025) | 6,8 MB | 28 s |
-| Residência, arquitetura (Revit 2024) | 66 MB | 3 min 53 s |
-| Residência, hidrossanitário (Revit 2024) | 119 MB | cerca de 8 min |
+| Arquivo | Tempo |
+|---|---|
+| Família | poucos segundos |
+| Projeto de até 10 MB | menos de 1 min |
+| Projeto de 50 a 120 MB | de 4 a 8 min |
 
 *Read this in [English](README.en.md).*
 

@@ -8,12 +8,11 @@ Drag the `.rfa` or `.rvt` onto `Conversor2023.exe` and you are done: the 2023 ve
   connectors, materials, views, sheets, schedules and tags all come along.
 - The original is never modified, and the result is checked before the program finishes.
 
-| Real case | Size | Time |
-|---|---|---|
-| MEP family: grease trap (Revit 2024) | 2.4 MB | 7 s |
-| Autodesk sample project (Revit 2025) | 6.8 MB | 28 s |
-| House, architecture (Revit 2024) | 66 MB | 3 min 53 s |
-| House, plumbing (Revit 2024) | 119 MB | about 8 min |
+| File | Time |
+|---|---|
+| Family | a few seconds |
+| Project up to 10 MB | under 1 min |
+| Project of 50 to 120 MB | 4 to 8 min |
 
 *Leia em [português](README.md).* The program's messages are in Portuguese.
 
