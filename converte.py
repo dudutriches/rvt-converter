@@ -548,6 +548,7 @@ def _compilar_transcodificador(ea, eb):
 
     pares = {}       # (src_num, dst_num) -> (ops_tuple, avisos_dict) ou None (requer AST)
     em_curso = set()
+    pulando = set()  # classes embutidas sendo descartadas agora (arvore que contem a si mesma -> AST)
 
     def skip_ops_um(t):
         """Ops para descartar um item da origem (None se puder conter ponteiro dono)."""
@@ -558,21 +559,25 @@ def _compilar_transcodificador(ea, eb):
             sub = f & 0x0f
             if sub == 0:
                 c = ea.classes.get(t[-1])
-                if c is None:
+                if c is None or c.num in pulando:
                     return None
-                res = []
-                if c.base:
-                    sb = skip_ops_um((0x0e, c.base))
-                    if sb is None:
-                        return None
-                    res.extend(sb)
-                for _, tc in c.campos:
-                    if not objeto.nao_gravado(tc):
-                        sv = skip_ops_valor(tc)
-                        if sv is None:
+                pulando.add(c.num)
+                try:
+                    res = []
+                    if c.base:
+                        sb = skip_ops_um((0x0e, c.base))
+                        if sb is None:
                             return None
-                        res.extend(sv)
-                return res
+                        res.extend(sb)
+                    for _, tc in c.campos:
+                        if not objeto.nao_gravado(tc):
+                            sv = skip_ops_valor(tc)
+                            if sv is None:
+                                return None
+                            res.extend(sv)
+                    return res
+                finally:
+                    pulando.discard(c.num)
             if sub == 3:
                 return [(1, 4)]
             return None   # ponteiro dono mudaria a fila/numeracao -> deixa para o AST
