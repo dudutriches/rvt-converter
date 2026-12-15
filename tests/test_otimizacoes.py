@@ -156,6 +156,41 @@ class TesteOtimizacoesCirurgicas(unittest.TestCase):
         self.assertEqual(obt_big, esp_big)
         self.assertEqual(av_big, g_big.avisos)
 
+    def test_campo_descartado_com_classe_recursiva_nao_estoura_pilha(self):
+        # 2026+: campo so da origem que e lista de objetos embutidos de uma classe que contem a si mesma (arvore)
+        import json
+        with open(catalogo.JSON_2023, encoding="utf-8") as f:
+            desc = json.load(f)
+        no = {"nome": "NoArvore2026", "base": 0, "ver": 1, "guids": [],
+              "campos": [["m_filhos", {"cod": "0000500e", "ref": 0}]]}
+        desc["classes"].append(no)
+        # o numero da classe conta tambem as classes embutidas em outras: le do catalogo montado
+        num_no = esquema.ler(catalogo.montar(desc)).por_nome["NoArvore2026"].num
+        no["campos"][0][1]["ref"] = num_no
+        def acha(cs, nome):
+            for c in cs:
+                if c["nome"] == nome:
+                    return c
+                defs = [tp["ref"]["def"] for _, tp in c["campos"] if isinstance(tp.get("ref"), dict)]
+                if isinstance(c.get("base"), dict):
+                    defs.append(c["base"]["def"])
+                r = acha(defs, nome)
+                if r:
+                    return r
+        acha(desc["classes"], "Identifier")["campos"].append(["m_arvore2026", {"cod": "0000500e", "ref": num_no}])
+        e26 = esquema.ler(catalogo.montar(desc))
+        self.assertEqual(len(e26.por_nome["Identifier"].campos), 2)
+        e23 = catalogo.esquema_2023()
+
+        num_id = e26.por_nome["Identifier"].num
+        buf = struct.pack("<HiI", num_id, 7, 0)     # m_id = 7, m_arvore2026 = lista vazia
+        g = converte.Gravador(e26, e23)
+        esp = g.raiz(objeto.Leitor(e26, buf, adiado=True).raiz())
+        av = {}
+        obt, _ = converte.transcodificar_corpo(e26, e23, buf, None, av)
+        self.assertEqual(obt, esp)
+        self.assertEqual(av, g.avisos)
+
     def test_script_sem_guard_main_seguro_no_windows(self):
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
