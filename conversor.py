@@ -5,8 +5,72 @@ pelos bytes (sem abrir o Revit).
 Uso:  python conversor.py <entrada.rfa|.rvt> [saida]
       (sem saida: grava <entrada>_R2023.rfa/.rvt ao lado da entrada)
 """
+from concurrent.futures import ProcessPoolExecutor
 import collections, os, re, struct, sys
 import rfa_io, esquema, objeto, converte, regras, catalogo
+
+PADRAO_TRABALHADORES = min(max((os.cpu_count() or 4) // 2, 2), 6)
+LIMIAR_PARALELO = 25000
+_WORKER_CTX = None
+
+
+def _pode_usar_multiprocessos():
+    import multiprocessing
+    if multiprocessing.current_process().name != "MainProcess":
+        return False
+    if getattr(sys, "frozen", False):
+        return True
+    mod_main = sys.modules.get("__main__")
+    arq_main = getattr(mod_main, "__file__", None)
+    if not arq_main or not os.path.isfile(arq_main):
+        return False
+    if getattr(mod_main, "__spec__", None) is not None:
+        return True
+    try:
+        with open(arq_main, "rb") as f:
+            return b"__name__" in f.read(262144)
+    except OSError:
+        return False
+
+
+def _init_worker_particao(cat_origem_bytes, es_esquemas, base_rede):
+    global _WORKER_CTX
+    objeto.ES_ESQUEMAS = es_esquemas
+    regras.BASE_DA_REDE = base_rede
+    ea = esquema.ler(cat_origem_bytes)
+    eb = catalogo.esquema_2023()
+    compilado = converte._compilar_transcodificador(ea, eb)
+    _WORKER_CTX = (ea, eb, compilado, struct.Struct("<H").unpack_from)
+
+
+def _converter_fatia_particao(args):
+    principal, removidos_ini, fatia = args
+    ea, eb, compilado, u16 = _WORKER_CTX
+    ea_classes = ea.classes
+    eb_por_nome = eb.por_nome
+    r = regras.Regras(principal=principal)
+    r.removidos = set(removidos_ini)
+    fora_local = set()
+    avisos_loc = {}
+    lista = []
+    bytes_lidos = 0
+    for eid, corpo in fatia:
+        if not corpo:
+            lista.append((eid, corpo))
+            continue
+        bytes_lidos += len(corpo)
+        cls_raiz = ea_classes.get(u16(corpo, 0)[0]) if len(corpo) >= 2 else None
+        if cls_raiz is not None and cls_raiz.nome not in eb_por_nome:
+            fora_local.add(eid)
+            k_av = "elemento removido (classe %s)" % cls_raiz.nome
+            avisos_loc[k_av] = avisos_loc.get(k_av, 0) + 1
+            continue
+        novo, sem_classe = converte.transcodificar_corpo(ea, eb, corpo, r, avisos_loc, compilado)
+        if sem_classe:
+            fora_local.add(eid)
+            continue
+        lista.append((eid, novo))
+    return lista, fora_local, avisos_loc, list(r.desconhecidos), bytes_lidos
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MAGIC_CAB = bytes.fromhex("62192205")      # inicio do cabecalho de Contents e RevitPreview4.0
@@ -110,8 +174,10 @@ def ano_do_arquivo(caminho):
 
 
 class Conversao(object):
-    def __init__(self, entrada):
+    def __init__(self, entrada, trabalhadores=None, limiar_paralelo=LIMIAR_PARALELO):
         self.entrada = os.path.abspath(entrada)
+        self.trabalhadores = PADRAO_TRABALHADORES if trabalhadores is None else max(int(trabalhadores), 1)
+        self.limiar_paralelo = limiar_paralelo
         avisar(0.0, "lendo o arquivo")
         self.S = rfa_io.ler_streams(entrada)
         self._gz_cache = {}
@@ -120,7 +186,7 @@ class Conversao(object):
         self.eb = catalogo.esquema_2023()
         self.avisos = {}
         self.docs = []          # regras de cada documento (principal primeiro)
-        objeto.ES_ESQUEMAS = esquemas_es_do_arquivo(self.S, self.ea)
+        self._preparar_es_e_arvores()
 
     def _gz1(self, nome):
         res = self._gz_cache.get(nome)
@@ -128,51 +194,118 @@ class Conversao(object):
             res = self._gz_cache[nome] = gz1(self.S[nome])
         return res
 
-    def _grava(self, arv, r, primeiro=converte._NAO_DADO):
+    def _preparar_es_e_arvores(self):
+        """Extrai os esquemas ES e reaproveita as arvores ja lidas de Global/Latest e ContentDocuments."""
+        objeto.ES_ESQUEMAS = {}
+        res = {}
+        self._arv_latest_cache = None
+        self._cdocs_cache = None
+        try:
+            L = objeto.Leitor(self.ea, self._gz1("Global/Latest")[1], adiado=True)
+            arv = L.raiz()
+            res.update(objeto.esquemas_es(self.ea, arv))
+            if not L.es:
+                self._arv_latest_cache = arv
+        except Exception:
+            pass
+        objeto.ES_ESQUEMAS = res
+        try:
+            x = self._gz1("Global/ContentDocuments")[1]; p = 0
+            itens_cd = []
+            precisa_reler = False
+            while p < len(x) - 4:
+                Lm = objeto.Leitor(self.ea, x[p:p + 4096], adiado=True)
+                marc = Lm.raiz(); p += Lm.p
+                if p >= len(x) - 4:
+                    itens_cd.append((marc, None))
+                    break
+                sz = struct.unpack_from("<I", x, p)[0]
+                blob = x[p + 4:p + 4 + sz]
+                Lb = objeto.Leitor(self.ea, blob, adiado=True)
+                arv_b = Lb.raiz()
+                novos_es = objeto.esquemas_es(self.ea, arv_b)
+                if novos_es:
+                    res.update(novos_es)
+                    objeto.ES_ESQUEMAS = res
+                if Lm.es or Lb.es:
+                    precisa_reler = True
+                itens_cd.append((marc, arv_b))
+                p += 4 + sz + 4
+            if not precisa_reler:
+                self._cdocs_cache = (itens_cd, x[p:])
+        except Exception:
+            self._cdocs_cache = None
+        if self._arv_latest_cache is None and res:
+            objeto.ES_ESQUEMAS = res
+
+    def _grava(self, arv, r):
         antes = len(r.removidos) if r is not None else 0
         g = converte.Gravador(self.ea, self.eb, r)
-        out = g.raiz(arv, primeiro)
+        out = g.raiz(arv)
         if r is not None and len(r.removidos) != antes:
-            # novos elementos removidos: regrava para refletir na tabela gravada antes na mesma arvore
+            # novos elementos removidos descobertos: regrava para atualizar tabelas gravadas antes na mesma arvore
             g = converte.Gravador(self.ea, self.eb, r)
-            out = g.raiz(arv, primeiro)
+            out = g.raiz(arv)
         for k, v in g.avisos.items():
             self.avisos[k] = self.avisos.get(k, 0) + v
         return out
 
     def objeto_simples(self, x, r):
         """Converte um stream que e um objeto so + terminador."""
-        L = objeto.Leitor(self.ea, x, adiado=True)
-        arv = L.raiz()
-        return self._grava(arv, r, L.menor_m) + x[L.p:]
+        antes = len(r.removidos) if r is not None else 0
+        novo, _, pos = converte.transcodificar_raiz(self.ea, self.eb, x, r, self.avisos)
+        if r is not None and len(r.removidos) != antes:
+            L = objeto.Leitor(self.ea, x, adiado=True)
+            return self._grava(L.raiz(), r) + x[L.p:]
+        return novo + x[pos:]
 
     # ---- documento principal
     def latest(self):
-        x = self._gz1("Global/Latest")[1]
         r = regras.Regras()
         self.docs.insert(0, r)
-        L = objeto.Leitor(self.ea, x, adiado=True)
-        self.arv_latest = L.raiz()
-        return self._grava(self.arv_latest, r, L.menor_m) + b"\0\0\0\0"
+        if self._arv_latest_cache is not None:
+            arv = self._arv_latest_cache
+            self._arv_latest_cache = None
+        else:
+            x = self._gz1("Global/Latest")[1]
+            arv = objeto.Leitor(self.ea, x, adiado=True).raiz()
+        return self._grava(arv, r) + b"\0\0\0\0"
 
     # ---- documentos embutidos
     def content_documents(self):
+        out = bytearray(); self.n_embutidos = []; self.chaves = []
+        if self._cdocs_cache is not None:
+            itens_cd, cauda = self._cdocs_cache
+            self._cdocs_cache = None
+            tot = max(len(itens_cd), 1)
+            for idx in range(len(itens_cd)):
+                marc, arv = itens_cd[idx]
+                itens_cd[idx] = None
+                avisar(0.04 + 0.16 * idx / tot, "famílias carregadas")
+                out += self._grava(marc, None)
+                if arv is None:
+                    break
+                self.chaves.append(repr(dict(marc[2][2]).get("m_oContentKey")))
+                r = regras.Regras(principal=False); self.docs.append(r)
+                novo = self._grava(arv, r)
+                self.n_embutidos.append(r.n_elementos)
+                out += struct.pack("<I", len(novo)) + novo + struct.pack("<I", len(novo))
+            return bytes(out) + cauda
         x = self._gz1("Global/ContentDocuments")[1]
-        out = bytearray(); p = 0; self.n_embutidos = []; self.chaves = []
+        p = 0
         while p < len(x) - 4:
             avisar(0.04 + 0.16 * p / len(x), "famílias carregadas")
             L = objeto.Leitor(self.ea, x[p:p + 4096], adiado=True)
             marc = L.raiz(); p += L.p
-            out += self._grava(marc, None, L.menor_m)
+            out += self._grava(marc, None)
             if p >= len(x) - 4:
                 break
             self.chaves.append(repr(dict(marc[2][2]).get("m_oContentKey")))
             sz = struct.unpack_from("<I", x, p)[0]
             blob = x[p + 4:p + 4 + sz]
             r = regras.Regras(principal=False); self.docs.append(r)
-            Lb = objeto.Leitor(self.ea, blob, adiado=True)
-            arv = Lb.raiz()
-            novo = self._grava(arv, r, Lb.menor_m)
+            arv = objeto.Leitor(self.ea, blob, adiado=True).raiz()
+            novo = self._grava(arv, r)
             self.n_embutidos.append(r.n_elementos)
             out += struct.pack("<I", len(novo)) + novo + struct.pack("<I", len(novo))
             p += 4 + sz + 4
@@ -201,11 +334,27 @@ class Conversao(object):
         avisar(0.24, "lendo a rede MEP")
         regras.BASE_DA_REDE = self.base_da_rede(lidos, largura_origem)
         total = sum(len(it.dados) for itens, _ in lidos.values() for it in itens if it.tipo == "bloco")
+        total_nobj = sum(it.nobj for itens, _ in lidos.values() for it in itens if it.tipo == "bloco")
         self.medidor = Medidor(total, 0.25, 0.95, "convertendo elementos")
-        for nome in sorted(lidos):
-            raw = self.S[nome]
-            itens, resto = lidos[nome]
-            self.partes[nome] = (raw[:particao.PREFIXO], resto, self._particao(itens, largura_origem))
+        pool = None
+        if (self.trabalhadores > 1 and total_nobj >= self.limiar_paralelo
+                and not objeto.RASTRO and _pode_usar_multiprocessos()):
+            try:
+                pool = ProcessPoolExecutor(
+                    max_workers=self.trabalhadores,
+                    initializer=_init_worker_particao,
+                    initargs=(self._gz1("Formats/Latest")[1], objeto.ES_ESQUEMAS, regras.BASE_DA_REDE),
+                )
+            except Exception:
+                pool = None
+        try:
+            for nome in sorted(lidos):
+                raw = self.S[nome]
+                itens, resto = lidos[nome]
+                self.partes[nome] = (raw[:particao.PREFIXO], resto, self._particao(itens, largura_origem, pool))
+        finally:
+            if pool is not None:
+                pool.shutdown()
 
     def base_da_rede(self, lidos, largura_origem):
         """{id do componente: id do segmento-base} da rede MEP (2025+: MEPNetworkTracker.m_component2BaseSegmentMap).
@@ -248,7 +397,58 @@ class Conversao(object):
             c = self.ea.classes.get(c.base) if c.base else None
         return out
 
-    def _particao(self, itens, largura_origem):
+    def _offset_m_classdef(self):
+        """Deslocamento fixo (em bytes, a partir de corpo[0]) do u16 de ElementHeader.m_classDef, ou None."""
+        eh = self.ea.por_nome.get("ElementHeader")
+        if eh is None or eh.base:
+            return None
+
+        def tam_fixo(t):
+            cod = t[0]; k = cod & 0xff; f = (cod >> 8) & 0xff
+            if k == 0x0d:
+                if f & 0x50:
+                    return None
+                return tam_fixo(t[-1][1])
+            if k == 0x0e:
+                if (f & 0x0f) != 0:
+                    return None
+                sub_c = self.ea.classes.get(t[-1])
+                if sub_c is None or sub_c.base:
+                    return None
+                s = 0
+                for _, st in sub_c.campos:
+                    if not objeto.nao_gravado(st):
+                        tf = tam_fixo(st)
+                        if tf is None:
+                            return None
+                        s += tf
+                mult = t[1] if (f & 0x50) == 0x10 else (None if (f & 0x40) else 1)
+                return None if mult is None else s * mult
+            if k == 0x08 or (f & 0x40):
+                return None
+            tb = objeto.TAM.get(k)
+            if tb is None:
+                return None
+            return tb * t[1] if (f & 0x50) == 0x10 else tb
+
+        off = 2   # 2 bytes iniciais do numero da classe raiz (ElementHeader)
+        for nm, t in eh.campos:
+            if objeto.nao_gravado(t):
+                continue
+            if nm == "m_classDef":
+                if (t[0] & 0xff) == 0x0e and ((t[0] >> 8) & 0x5f) == 0:
+                    cd_cls = self.ea.classes.get(t[-1])
+                    grav = [st for _, st in cd_cls.campos if not objeto.nao_gravado(st)] if cd_cls and not cd_cls.base else []
+                    if len(grav) == 1 and grav[0][0] == 0x0a:
+                        return (eh.num, off)
+                return None
+            tf = tam_fixo(t)
+            if tf is None:
+                return None
+            off += tf
+        return None
+
+    def _particao(self, itens, largura_origem, pool=None):
         import particao
         docs = []
         for i, it in enumerate(itens):
@@ -259,6 +459,11 @@ class Conversao(object):
             elif it.tipo == "bloco":
                 docs[-1]["tipos"].setdefault(it.classe, []).append((itens[i - 1].campos[0], it.dados))
         saida = []
+        info_cd = self._offset_m_classdef()
+        ea_classes = self.ea.classes
+        eb_por_nome = self.eb.por_nome
+        compilado = converte._compilar_transcodificador(self.ea, self.eb)
+        u16 = struct.Struct("<H").unpack_from
         for nd, d in enumerate(docs):
             nd = self._doc_do_marcador(d["marcador"].arv, nd)
             r = self.docs[nd] if nd < len(self.docs) else regras.Regras(principal=False)
@@ -266,41 +471,79 @@ class Conversao(object):
             novos = collections.OrderedDict()
             brutos = {cl: particao.registros(bl, cl, largura_origem) for cl, bl in d["tipos"].items()}
             # 1a passada: cabecalhos (tipo 101) dizem a classe; sem equivalente no 2023 = elemento sai
-            ref = self.ea.por_nome["ClassDefinitionRef"].num
             medidor = getattr(self, "medidor", None) or Medidor(1, 0, 0, "")
             for eid, corpo in brutos.get(101, []):
                 if not corpo:
                     continue
                 medidor.soma(len(corpo))
-                arv = objeto.Leitor(self.ea, corpo, adiado=True).raiz()
-                cd = dict(arv[2][2]).get("m_classDef")
-                if cd:
-                    num = struct.unpack("<H", cd[2][0][1])[0]
-                    nm = self.ea.classes[num].nome if num in self.ea.classes else None
-                    if num and regras.CLASSES_TROCADAS.get(nm, nm) not in self.eb.por_nome:
+                if info_cd is not None and len(corpo) >= info_cd[1] + 2 and u16(corpo, 0)[0] == info_cd[0]:
+                    num = u16(corpo, info_cd[1])[0]
+                else:
+                    arv = objeto.Leitor(self.ea, corpo, adiado=True).raiz()
+                    cd = dict(arv[2][2]).get("m_classDef")
+                    num = u16(cd[2][0][1], 0)[0] if cd else 0
+                if num:
+                    c_def = ea_classes.get(num)
+                    nm = c_def.nome if c_def is not None else None
+                    if regras.CLASSES_TROCADAS.get(nm, nm) not in eb_por_nome:
                         fora.add(eid)
-                        self.avisos["elemento removido (classe %s)" % nm] = self.avisos.get("elemento removido (classe %s)" % nm, 0) + 1
+                        k_av = "elemento removido (classe %s)" % nm
+                        self.avisos[k_av] = self.avisos.get(k_av, 0) + 1
             r.removidos = fora
             for cl in sorted(brutos):
+                regs_cl = brutos[cl]
+                if pool is not None and len(regs_cl) >= max(self.limiar_paralelo // 4, 4):
+                    pendentes = []
+                    tot_b = 0
+                    for eid, corpo in regs_cl:
+                        if eid in fora:
+                            if corpo and cl != 101:
+                                medidor.soma(len(corpo))
+                            continue
+                        pendentes.append((eid, corpo))
+                        if corpo:
+                            tot_b += len(corpo)
+                    alvo_b = max(tot_b // (self.trabalhadores * 3), 32768)
+                    fatias = []
+                    atual = []; acum = 0
+                    for par_ec in pendentes:
+                        atual.append(par_ec)
+                        acum += len(par_ec[1]) if par_ec[1] else 16
+                        if acum >= alvo_b:
+                            fatias.append((r.principal, fora, atual))
+                            atual = []; acum = 0
+                    if atual:
+                        fatias.append((r.principal, fora, atual))
+                    lista = []
+                    for lst_f, fora_f, av_f, desc_f, blidos in pool.map(_converter_fatia_particao, fatias):
+                        if cl != 101 and blidos:
+                            medidor.soma(blidos)
+                        lista.extend(lst_f)
+                        if fora_f:
+                            fora.update(fora_f)
+                        for k_av, v_av in av_f.items():
+                            self.avisos[k_av] = self.avisos.get(k_av, 0) + v_av
+                        if desc_f:
+                            r.desconhecidos.update(desc_f)
+                    novos[cl] = lista
+                    r.removidos = fora
+                    continue
                 lista = []
-                for eid, corpo in brutos[cl]:
+                for eid, corpo in regs_cl:
                     if corpo and cl != 101:
                         medidor.soma(len(corpo))
                     if eid in fora:
                         continue
                     if not corpo:
                         lista.append((eid, corpo)); continue
-                    L = objeto.Leitor(self.ea, corpo, adiado=True)
-                    arv = L.raiz()
-                    nome = self.ea.classes[arv[1]].nome
-                    if nome not in self.eb.por_nome:
-                        fora.add(eid); self.avisos["elemento removido (classe %s)" % nome] = self.avisos.get("elemento removido (classe %s)" % nome, 0) + 1
+                    cls_raiz = ea_classes.get(u16(corpo, 0)[0]) if len(corpo) >= 2 else None
+                    if cls_raiz is not None and cls_raiz.nome not in eb_por_nome:
+                        fora.add(eid)
+                        k_av = "elemento removido (classe %s)" % cls_raiz.nome
+                        self.avisos[k_av] = self.avisos.get(k_av, 0) + 1
                         continue
-                    g = converte.Gravador(self.ea, self.eb, r)
-                    novo = g.raiz(arv, L.menor_m) + L.cauda
-                    for k, v in g.avisos.items():
-                        self.avisos[k] = self.avisos.get(k, 0) + v
-                    if g.sem_classe:
+                    novo, sem_classe = converte.transcodificar_corpo(self.ea, self.eb, corpo, r, self.avisos, compilado)
+                    if sem_classe:
                         fora.add(eid); continue
                     lista.append((eid, novo))
                 novos[cl] = lista
@@ -371,7 +614,8 @@ class Conversao(object):
         from concurrent.futures import ThreadPoolExecutor
         import particao
         prefixo, resto, docs = self.partes[nome]
-        blocos_por_doc = []; todos_dados = []
+        blocos_por_doc = []
+        todos_dados = []
         for d in docs:
             bl_doc = []
             if d["tipos"]:
@@ -385,6 +629,7 @@ class Conversao(object):
                 gzs = list(ex.map(rfa_io.gzip_revit, todos_dados))
         else:
             gzs = [rfa_io.gzip_revit(x) for x in todos_dados]
+
         out = bytearray(prefixo)
         for d, bl_doc in zip(docs, blocos_por_doc):
             marc = d["marcador"].arv
@@ -419,6 +664,7 @@ class Conversao(object):
         b = bytearray(self.S["BasicFileInfo"])
         pre, x, suf = self._gz1("Contents")
         L = objeto.Leitor(self.ea, x, adiado=True); arv = L.raiz()
+        self._contents_lido = (arv, L.p)
         build = dict(arv[2][2])["m_softwareVersion"][1].decode("utf-16-le")
         ano = None
         for enc in ("utf-16-le", "utf-16-be"):
@@ -515,6 +761,7 @@ class Conversao(object):
             out[nome] = self._com_gzip(nome, self.objeto_simples(self._gz1(nome)[1], raiz))
         out["Global/DocumentIncrementTable"] = self._com_gzip(
             "Global/DocumentIncrementTable", self.incrementos(self._gz1("Global/DocumentIncrementTable")[1], raiz))
+        # Catalogo 2023.0 montado de catalogo_2023.json (catalogo.py), ja pre-compactado em cache.
         pre_fmt, _, suf_fmt = self._gz1("Formats/Latest")
         out["Formats/Latest"] = pre_fmt + catalogo.catalogo_2023_gz() + bytes(len(suf_fmt))
         # Cabecalho de Contents e da miniatura: magic, versao do formato (27 = 2024, 26 = 2023), u32 1, u32 n + n bytes
@@ -528,7 +775,9 @@ class Conversao(object):
             # 2025+: u32 n = 0 e sem o bloco fixo; o 2023 le o bloco e da "acesso alem do fim" (CArchiveException 3).
             # Remontado como na referencia FUSATI (rvtconvert): n = 1, byte 0x70, bloco fixo, segundo magic + tamanho
             pre = pre[:12] + CONTENTS_2023_MEIO + pre[16:]
-        out["Contents"] = bytes(pre) + rfa_io.gzip_revit(self.objeto_simples(x, raiz)) + bytes(len(suf))
+        arv_c, pos_c = getattr(self, "_contents_lido", (None, 0))
+        corpo_c = (self._grava(arv_c, raiz) + x[pos_c:]) if arv_c is not None else self.objeto_simples(x, raiz)
+        out["Contents"] = bytes(pre) + rfa_io.gzip_revit(corpo_c) + bytes(len(suf))
         if "RevitPreview4.0" in S:
             p = bytearray(S["RevitPreview4.0"])
             if p[:4] == MAGIC_CAB:

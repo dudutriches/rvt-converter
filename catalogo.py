@@ -133,26 +133,52 @@ def montar(desc):
 
 
 _CACHE = {}
+CACHE_BIN_2023 = os.path.join(AQUI, ".catalogo_2023.bin")
+
+
+def _carregar_2023():
+    if "2023" in _CACHE:
+        return
+    st = os.stat(JSON_2023)
+    assinatura = struct.pack("<QQ", int(st.st_mtime_ns), int(st.st_size))
+    try:
+        with open(CACHE_BIN_2023, "rb") as f:
+            blob = f.read()
+        if len(blob) > 20 and blob[:16] == assinatura:
+            n_raw = struct.unpack_from("<I", blob, 16)[0]
+            if 20 + n_raw < len(blob):
+                _CACHE["2023"] = blob[20:20 + n_raw]
+                _CACHE["2023_gz"] = blob[20 + n_raw:]
+                return
+    except OSError:
+        pass
+    import rfa_io
+    with io.open(JSON_2023, encoding="utf-8") as f:
+        raw = montar(json.load(f))
+    gz = rfa_io.gzip_revit(raw)
+    _CACHE["2023"] = raw
+    _CACHE["2023_gz"] = gz
+    try:
+        with open(CACHE_BIN_2023, "wb") as f:
+            f.write(assinatura + struct.pack("<I", len(raw)) + raw + gz)
+    except OSError:
+        pass
 
 
 def catalogo_2023():
     """Bytes do catalogo do Revit 2023.0 (build 20211215), montados a partir de catalogo_2023.json."""
-    if "2023" not in _CACHE:
-        with io.open(JSON_2023, encoding="utf-8") as f:
-            _CACHE["2023"] = montar(json.load(f))
+    _carregar_2023()
     return _CACHE["2023"]
 
 
 def catalogo_2023_gz():
-    """Catalogo do Revit 2023.0 ja compactado em gzip (evita recompactar a cada arquivo)."""
-    if "2023_gz" not in _CACHE:
-        import rfa_io
-        _CACHE["2023_gz"] = rfa_io.gzip_revit(catalogo_2023())
+    """Stream gzip do catalogo do Revit 2023.0 ja compactado (evita recompactar a cada arquivo)."""
+    _carregar_2023()
     return _CACHE["2023_gz"]
 
 
 def esquema_2023():
-    """esquema.Leitor do catalogo 2023.0 pre-lido em memoria."""
+    """esquema.Leitor do catalogo do Revit 2023.0 pre-lido em memoria."""
     if "2023_esq" not in _CACHE:
         import esquema
         _CACHE["2023_esq"] = esquema.ler(catalogo_2023())

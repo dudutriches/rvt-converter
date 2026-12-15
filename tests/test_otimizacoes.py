@@ -102,6 +102,71 @@ class TesteOtimizacoesCirurgicas(unittest.TestCase):
         L24 = objeto.Leitor(e24, b24, adiado=True)
         self.assertEqual(converte.Gravador(e24, e23).raiz(L24.raiz()), struct.pack("<Hi", num23, 456))
 
+    def test_validar_raiz_aceita_validos_e_rejeita_corrompidos(self):
+        esq = catalogo.esquema_2023()
+        num_eh = esq.por_nome["ElementHeader"].num
+        g = converte.Gravador(esq, esq)
+        g.out += struct.pack("<H", num_eh)
+        g.objeto(None, num_eh, "ElementHeader")
+        valido = bytes(g.out)
+
+        self.assertEqual(objeto.validar_raiz(esq, valido), len(valido))
+        with self.assertRaises(objeto.Erro):
+            objeto.validar_raiz(esq, struct.pack("<H", 65000))
+        with self.assertRaises(objeto.Erro):
+            objeto.validar_raiz(esq, valido[:-3])
+
+    def test_transcodificar_corpo_e_raiz_64_para_32_bits(self):
+        import json
+        with open(catalogo.JSON_2023, encoding="utf-8") as f:
+            desc25 = json.load(f)
+        def patch_cls(c):
+            if c["nome"] in ("ElementId", "Identifier"):
+                c["campos"] = [[nm + "64" if nm in ("m_id", "m_other") and tp["cod"] == "00000004" else nm,
+                                {"cod": "0000000b"} if nm in ("m_id", "m_other") and tp["cod"] == "00000004" else tp]
+                               for nm, tp in c["campos"]]
+            for _, tp in c["campos"]:
+                if isinstance(tp.get("ref"), dict):
+                    patch_cls(tp["ref"]["def"])
+            if isinstance(c.get("base"), dict):
+                patch_cls(c["base"]["def"])
+
+        for c in desc25["classes"]:
+            patch_cls(c)
+        e25 = esquema.ler(catalogo.montar(desc25))
+        e23 = catalogo.esquema_2023()
+
+        # ElementParents com filtro de elemento removido
+        num_ep = e25.por_nome["ElementParents"].num
+        buf = struct.pack("<HIqqqIIIIIIIB", num_ep, 3, 100, 999, 200, 0, 0, 0, 0, 0, 0, 0, 1)
+        r = regras.Regras(); r.removidos = {999}
+        esp = converte.Gravador(e25, e23, r).raiz(objeto.Leitor(e25, buf, adiado=True).raiz())
+        av = {}
+        obt, sem_cls = converte.transcodificar_corpo(e25, e23, buf, r, av)
+        self.assertEqual(obt, esp)
+        self.assertFalse(sem_cls)
+
+        # Overflow de 32 bits emite o mesmo aviso do Gravador
+        num_id = e25.por_nome["ElementId"].num
+        buf_big = struct.pack("<Hq", num_id, 1 << 40)
+        g_big = converte.Gravador(e25, e23, r)
+        esp_big = g_big.raiz(objeto.Leitor(e25, buf_big, adiado=True).raiz())
+        av_big = {}
+        obt_big, _ = converte.transcodificar_corpo(e25, e23, buf_big, r, av_big)
+        self.assertEqual(obt_big, esp_big)
+        self.assertEqual(av_big, g_big.avisos)
+
+    def test_script_sem_guard_main_seguro_no_windows(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            arq = os.path.join(tmp, "sem_main.py")
+            with open(arq, "w", encoding="utf-8") as f:
+                f.write("import sys\nsys.path.insert(0, %r)\nimport conversor\n"
+                        "print('SAFE', conversor._pode_usar_multiprocessos())\n" % RAIZ)
+            p = subprocess.run([sys.executable, arq], capture_output=True, text=True, timeout=10)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("SAFE False", p.stdout)
+
     def test_amostras_locais_se_definidas(self):
         pasta = os.environ.get("RVT_AMOSTRAS")
         if not pasta or not os.path.isdir(pasta):

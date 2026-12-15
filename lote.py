@@ -29,13 +29,13 @@ def verificar(caminho, progresso=None):
         else:
             S[k] = v
     bruto = None
-    fmt = gz1(S["Formats/Latest"])[1]
-    E = catalogo.esquema_2023() if fmt == catalogo.catalogo_2023() else esquema.ler(fmt)
+    fmt_bytes = gz1(S["Formats/Latest"])[1]
+    E = catalogo.esquema_2023() if fmt_bytes == catalogo.catalogo_2023() else esquema.ler(fmt_bytes)
     objeto.ES_ESQUEMAS = esquemas_es_do_arquivo(S, E)
 
     def um(nome, x):
         try:
-            L = objeto.Leitor(E, x, adiado=True); L.raiz()
+            objeto.validar_raiz(E, x)
         except Exception as e:
             prob.append("%s: %s" % (nome, str(e)[:150]))
 
@@ -45,7 +45,7 @@ def verificar(caminho, progresso=None):
     x = gz1(S["Global/ContentDocuments"])[1]; p = 0; ndoc = 0
     try:
         while p < len(x) - 4:
-            L = objeto.Leitor(E, x[p:p + 4096], adiado=True); L.raiz(); p += L.p
+            p += objeto.validar_raiz(E, x[p:p + 4096])
             if p >= len(x) - 4:
                 break
             sz = struct.unpack_from("<I", x, p)[0]
@@ -80,7 +80,7 @@ def verificar(caminho, progresso=None):
                     prox = feito + total // 100
                     progresso(min(feito / total, 1.0))
                 try:
-                    objeto.Leitor(E, corpo, adiado=True).raiz()
+                    objeto.validar_raiz(E, corpo)
                 except Exception as e:
                     prob.append("elemento %d (doc %d, tipo %d): %s" % (eid, nd, cl, str(e)[:120]))
     if nreg == 0:
