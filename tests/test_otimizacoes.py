@@ -51,6 +51,13 @@ class TesteOtimizacoesCirurgicas(unittest.TestCase):
             mut2[-1] ^= 0x80
             self.assertGreaterEqual(rfa_io.conferir_e_tirar_codigos(bytes(mut2))[2], 1)
 
+    def test_ultimo_bloco_25_bytes_m2(self):
+        # gravado pelo Revit: 1 byte de dados, h = x^2 + x + 1, d = 65 (Partitions/273 de um projeto real)
+        bloco = bytes.fromhex("ff000000000000c0fe01000000000080fd0300000000000003")
+        self.assertTrue(rfa_io._final_ok(bloco))
+        self.assertEqual(rfa_io._dados_do_final(bloco), bloco[:8])      # 65 bits antes da paridade
+        self.assertFalse(rfa_io._final_ok(b"\xfe" + bloco[1:]))
+
     def test_cache_catalogo_2023_em_memoria(self):
         raw = catalogo.catalogo_2023()
         esq = catalogo.esquema_2023()
