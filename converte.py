@@ -532,6 +532,21 @@ def _compactar_trans_ops(ops):
     return tuple(out)
 
 
+def _sem_ponteiro(ops):
+    """True se as ops nao tocam ponteiros/refs/ElemTable nem pares recursivos (seguras para gravar fora de ordem)."""
+    for op in ops:
+        if type(op) is int:
+            continue
+        k = op[0]
+        if k in (8, 9, 16, 17):
+            return False
+        if k in (14, 15) and not _sem_ponteiro(op[1]):
+            return False
+        if k == 18 and not all(_sem_ponteiro(x) for x in op[1]):
+            return False
+    return True
+
+
 def _compilar_transcodificador(ea, eb):
     chave_cache = ("_trans_v1", id(eb))
     cached = ea.__dict__.get(chave_cache)
@@ -758,6 +773,46 @@ def _compilar_transcodificador(ea, eb):
 
         return ops_um(ts, td, renomeado)
 
+    def compilar_reordenado(passos, campos_leitura, mapa_pos_leitura):
+        """Campos em outra ordem no 2023 (o 2024 moveu muitos ...Id: GInfo, CurveElem, FamilyInstance...).
+        Le cada campo da origem na ordem do arquivo para um buffer e grava os buffers na ordem do destino (op 18).
+        So aceita campos sem ponteiro: a numeracao dos objetos donos segue a ordem de gravacao."""
+        por_campo = [None] * len(campos_leitura)
+        destino = []
+        avisos = {}
+        for cn, nm, t_dst, _, i_niv, pos_niv, renomeado, troca in passos:
+            if troca:
+                return None
+            if i_niv is None:
+                if (cn, nm) in regras.DERIVADOS_VALOR or (cn, nm) in regras.DERIVADOS:
+                    return None
+                k_av = "campo novo no destino: %s.%s" % (cn, nm)
+                avisos[k_av] = avisos.get(k_av, 0) + 1
+                destino.append(bytes_padrao(cn, nm, t_dst))
+                continue
+            if renomeado and (cn, nm) in regras.ADAPTA:
+                return None
+            j = mapa_pos_leitura[(i_niv, pos_niv)]
+            fc = ops_campo(cn, nm, campos_leitura[j][2], t_dst, renomeado)
+            if fc is None or not _sem_ponteiro(fc[0]):
+                return None
+            por_campo[j] = _compactar_trans_ops(fc[0])
+            for k_av, v_av in fc[1].items():
+                avisos[k_av] = avisos.get(k_av, 0) + v_av
+            destino.append(j)
+        leitura = []
+        for j, (u_cls, u_nm, u_t) in enumerate(campos_leitura):
+            if por_campo[j] is not None:
+                leitura.append(por_campo[j])
+                continue
+            sk = skip_ops_valor(u_t)
+            if sk is None:
+                return None
+            k_av = "campo descartado: %s.%s" % (u_cls, u_nm)
+            avisos[k_av] = avisos.get(k_av, 0) + 1
+            leitura.append(_compactar_trans_ops(sk))
+        return ((18, tuple(leitura), tuple(destino)),), avisos
+
     def compilar_par(src_num, dst_num):
         chave = (src_num, dst_num)
         if chave in pares:
@@ -798,6 +853,12 @@ def _compilar_transcodificador(ea, eb):
 
         em_curso.add(chave)
         try:
+            alvos = [mapa_pos_leitura[(ps[4], ps[5])] for ps in passos if ps[4] is not None]
+            if any(b <= a for a, b in zip(alvos, alvos[1:])):
+                # campos reordenados entre versoes: plano com buffers (sem ponteiros) ou AST
+                res = compilar_reordenado(passos, campos_leitura, mapa_pos_leitura)
+                pares[chave] = res
+                return res
             ops = []
             avisos = {}
             prox_leitura = 0
@@ -900,7 +961,7 @@ def transcodificar_raiz(ea, eb, corpo, r=None, avisos_out=None, compilado=None):
                 removidos = r.removidos if (r is not None and r.removidos) else None
 
                 def exec_ops(ops, p):
-                    nonlocal primeiro, prox, max_ref_antes
+                    nonlocal primeiro, prox, max_ref_antes, out_ext
                     for op in ops:
                         if type(op) is int:
                             np = p + op
@@ -1093,6 +1154,20 @@ def transcodificar_raiz(ea, eb, corpo, r=None, avisos_out=None, compilado=None):
                             for k_av, v_av in cp_rec[1].items():
                                 avisos_loc[k_av] = avisos_loc.get(k_av, 0) + v_av
                             p = exec_ops(cp_rec[0], p)
+                        elif kd == 18:
+                            # campos reordenados: le na ordem da origem, um buffer por campo, grava na ordem do 2023
+                            salvo = out_ext
+                            partes = []
+                            try:
+                                for f_ops in op[1]:
+                                    buf = bytearray()
+                                    out_ext = buf.extend
+                                    p = exec_ops(f_ops, p)
+                                    partes.append(buf)
+                            finally:
+                                out_ext = salvo
+                            for item in op[2]:
+                                out_ext(partes[item] if type(item) is int else item)
                         elif kd == 17:
                             if p + 4 > fim:
                                 raise objeto.Erro("fim dos dados em ElemTable")

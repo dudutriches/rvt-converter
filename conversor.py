@@ -9,8 +9,11 @@ from concurrent.futures import ProcessPoolExecutor
 import collections, os, re, struct, sys
 import rfa_io, esquema, objeto, converte, regras, catalogo
 
-PADRAO_TRABALHADORES = min(max((os.cpu_count() or 4) // 2, 2), 6)
+PADRAO_TRABALHADORES = min(max((os.cpu_count() or 4) // 2, 2), 12)
 LIMIAR_PARALELO = 25000
+# classe com poucos registros mas muitos bytes (GElement: ~28 mil registros, ~600 MB num projeto de 419 MB)
+# tambem vai para o pool; contando so registros ela rodava sozinha no processo principal
+LIMIAR_BYTES_PARALELO = 4 << 20
 _WORKER_CTX = None
 
 
@@ -70,7 +73,9 @@ def _converter_fatia_particao(args):
             fora_local.add(eid)
             continue
         lista.append((eid, novo))
-    return lista, fora_local, avisos_loc, list(r.desconhecidos), bytes_lidos
+    # ids que Regras.filtra tirou durante a conversao (no processo principal valeriam para os registros seguintes)
+    novos_rem = r.removidos.difference(removidos_ini)
+    return lista, fora_local, avisos_loc, list(r.desconhecidos), bytes_lidos, novos_rem
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MAGIC_CAB = bytes.fromhex("62192205")      # inicio do cabecalho de Contents e RevitPreview4.0
@@ -490,9 +495,13 @@ class Conversao(object):
                         k_av = "elemento removido (classe %s)" % nm
                         self.avisos[k_av] = self.avisos.get(k_av, 0) + 1
             r.removidos = fora
-            for cl in sorted(brutos):
+            lote = self._doc_no_pool(pool, brutos, fora, r, medidor) if pool is not None else None
+            if lote is not None:
+                novos = lote
+            for cl in (() if lote is not None else sorted(brutos)):
                 regs_cl = brutos[cl]
-                if pool is not None and len(regs_cl) >= max(self.limiar_paralelo // 4, 4):
+                if pool is not None and (len(regs_cl) >= max(self.limiar_paralelo // 4, 4) or
+                                         sum(len(c) for _, c in regs_cl if c) >= LIMIAR_BYTES_PARALELO):
                     pendentes = []
                     tot_b = 0
                     for eid, corpo in regs_cl:
@@ -515,12 +524,14 @@ class Conversao(object):
                     if atual:
                         fatias.append((r.principal, fora, atual))
                     lista = []
-                    for lst_f, fora_f, av_f, desc_f, blidos in pool.map(_converter_fatia_particao, fatias):
+                    for lst_f, fora_f, av_f, desc_f, blidos, rem_f in pool.map(_converter_fatia_particao, fatias):
                         if cl != 101 and blidos:
                             medidor.soma(blidos)
                         lista.extend(lst_f)
                         if fora_f:
                             fora.update(fora_f)
+                        if rem_f:
+                            fora.update(rem_f)
                         for k_av, v_av in av_f.items():
                             self.avisos[k_av] = self.avisos.get(k_av, 0) + v_av
                         if desc_f:
@@ -554,6 +565,39 @@ class Conversao(object):
             saida.append({"marcador": d["marcador"], "assinatura": d["assinatura"], "tipos": novos,
                           "doc": nd, "removidos_aqui": n_fora})
         return saida
+
+    def _doc_no_pool(self, pool, brutos, fora, r, medidor):
+        """Todas as classes de um documento numa pool.map so (agrupadas por classe e documento, a maioria ficava
+        abaixo do limiar e rodava em sequencia: 1,8 milhao de registros num projeto de 419 MB).
+        Devolve None se algum registro tirou elemento novo: quem chama refaz o documento em sequencia, onde cada
+        remocao ja vale para os registros seguintes (saida identica a sequencial)."""
+        tot_b = sum(len(c) for regs in brutos.values() for e, c in regs if c and e not in fora)
+        alvo_b = max(tot_b // (self.trabalhadores * 3), 32768)
+        fatias = []; classes = []
+        for cl in sorted(brutos):
+            atual = []; acum = 0
+            for eid, corpo in brutos[cl]:
+                if eid in fora:
+                    continue
+                atual.append((eid, corpo))
+                acum += len(corpo) if corpo else 16
+                if acum >= alvo_b:
+                    fatias.append((r.principal, fora, atual)); classes.append(cl)
+                    atual = []; acum = 0
+            if atual:
+                fatias.append((r.principal, fora, atual)); classes.append(cl)
+        res = list(pool.map(_converter_fatia_particao, fatias))
+        if any(fora_f or rem_f for _, fora_f, _, _, _, rem_f in res):
+            return None
+        novos = collections.OrderedDict((cl, []) for cl in sorted(brutos))
+        for cl, (lst_f, _, av_f, desc_f, _, _) in zip(classes, res):
+            novos[cl].extend(lst_f)
+            for k_av, v_av in av_f.items():
+                self.avisos[k_av] = self.avisos.get(k_av, 0) + v_av
+            if desc_f:
+                r.desconhecidos.update(desc_f)
+        medidor.soma(sum(len(c) for cl, regs in brutos.items() if cl != 101 for _, c in regs if c))
+        return novos
 
     def contagens_por_particao(self, total_novo):
         """{i: (contagem original, contagem nova)} de cada stream Partitions/<i>

@@ -163,6 +163,57 @@ class TesteOtimizacoesCirurgicas(unittest.TestCase):
         self.assertEqual(obt_big, esp_big)
         self.assertEqual(av_big, g_big.avisos)
 
+    def test_campos_reordenados_usam_plano_rapido_com_bytes_do_ast(self):
+        # 2024: GInfo grava m_categoryId primeiro (2023: m_tag, m_controlCommand, m_categoryId, m_flags)
+        import json
+        with open(catalogo.JSON_2023, encoding="utf-8") as f:
+            desc = json.load(f)
+        def acha(cs, nome):
+            for c in cs:
+                if c["nome"] == nome:
+                    return c
+                defs = [tp["ref"]["def"] for _, tp in c["campos"] if isinstance(tp.get("ref"), dict)]
+                if isinstance(c.get("base"), dict):
+                    defs.append(c["base"]["def"])
+                r = acha(defs, nome)
+                if r:
+                    return r
+        gi = acha(desc["classes"], "GInfo")
+        gi["campos"] = [gi["campos"][2]] + gi["campos"][:2] + gi["campos"][3:]
+        e24 = esquema.ler(catalogo.montar(desc))
+        self.assertEqual([n for n, _ in e24.por_nome["GInfo"].campos][:3], ["m_categoryId", "m_tag", "m_controlCommand"])
+        e23 = catalogo.esquema_2023()
+        num = e24.por_nome["GInfo"].num
+        plano = converte._compilar_transcodificador(e24, e23)[0].get(num)
+        self.assertIsNotNone(plano)
+        self.assertTrue(any(type(op) is tuple and op[0] == 18 for op in plano[1]))
+        buf = struct.pack("<HiiiI", num, -2000123, 7, 9, 0x80000001)
+        g = converte.Gravador(e24, e23)
+        esp = g.raiz(objeto.Leitor(e24, buf, adiado=True).raiz())
+        av = {}
+        obt, sem_cls = converte.transcodificar_corpo(e24, e23, buf, None, av)
+        self.assertEqual(obt, esp)
+        self.assertEqual(obt[2:], struct.pack("<iiiI", 7, 9, -2000123, 0x80000001))
+        self.assertFalse(sem_cls)
+        self.assertEqual(av, g.avisos)
+
+    def test_doc_no_pool_agrupa_por_classe_e_recusa_remocao_nova(self):
+        class PoolFalso(object):
+            def __init__(self, rem):
+                self.rem = rem
+            def map(self, fn, fatias):
+                return [([(e, b"n" + c) for e, c in f[2]], set(), {"aviso": 1}, ["d"], 0, self.rem) for f in fatias]
+        c = object.__new__(conversor.Conversao)
+        c.trabalhadores = 2; c.avisos = {}
+        brutos = {7: [(1, b"a"), (2, b"b")], 101: [(1, b"h"), (3, b"x")]}
+        r = regras.Regras()
+        med = conversor.Medidor(1, 0, 0, "")
+        novos = c._doc_no_pool(PoolFalso(set()), brutos, {3}, r, med)
+        self.assertEqual(list(novos.items()), [(7, [(1, b"na"), (2, b"nb")]), (101, [(1, b"nh")])])
+        self.assertEqual(c.avisos, {"aviso": 2})
+        self.assertEqual(r.desconhecidos, {"d"})
+        self.assertIsNone(c._doc_no_pool(PoolFalso({99}), brutos, {3}, r, med))
+
     def test_campo_descartado_com_classe_recursiva_nao_estoura_pilha(self):
         # 2026+: campo so da origem que e lista de objetos embutidos de uma classe que contem a si mesma (arvore)
         import json
