@@ -13,7 +13,6 @@ _PACK_H = struct.Struct("<H").pack
 _PACK_I = struct.Struct("<i").pack
 _PACK_U32 = struct.Struct("<I").pack
 _PACK_Q = struct.Struct("<q").pack
-_PLANOS = {}    # (id(e_src), id(e_dst), classe de destino, classes e campos dos niveis da origem) -> casamento
 _POS_BASE = {}  # nomes dos campos de um nivel -> posicao do <base> (-1: nao tem)
 _NAO_DADO = object()
 
@@ -42,6 +41,7 @@ class Gravador(object):
         self.sem_classe = False
         self.descartados = set()      # numeros de objetos de classe sem equivalente (as referencias viram nulo)
         self._rapido_1niv = e_src.__dict__.setdefault(("_grav_1niv", id(e_dst)), {})
+        self._planos = e_src.__dict__.setdefault(("_planos", id(e_dst)), {})
 
     def aviso(self, chave):
         self.avisos[chave] = self.avisos.get(chave, 0) + 1
@@ -230,7 +230,7 @@ class Gravador(object):
                 self.valor(v, c.campos[0][1], onde); return
         if self.rastro is None and type(v) is tuple and len(v) == 3 and v[0] == "obj":
             p1 = self._rapido_1niv.get((num, v[1])); cs0 = v[2]
-            if p1 is not None and len(cs0) == p1[0]:
+            if p1 is not None and len(cs0) == len(p1[0]) and all(k == n for (k, _), n in zip(cs0, p1[0])):
                 tag = p1[3]
                 if tag == 1:
                     b0 = cs0[0][1]
@@ -291,10 +291,10 @@ class Gravador(object):
         if v and niveis and niveis[0][0] != c.nome and regras.CLASSES_TROCADAS.get(niveis[0][0]) != c.nome:
             self.aviso("classe %s gravada como %s" % (niveis[0][0], c.nome))
         # O casamento dos campos so depende dos catalogos, das classes e dos nomes dos campos
-        chave = (id(self.s), id(self.d), num, tuple([(n, ns) for n, _, ns in niveis]))
-        plano = _PLANOS.get(chave)
+        chave = (num, tuple([(n, ns) for n, _, ns in niveis]))
+        plano = self._planos.get(chave)
         if plano is None:
-            plano = _PLANOS[chave] = self._plano(c, niveis)
+            plano = self._planos[chave] = self._plano(c, niveis)
         passos, descartados = plano
         if (self.rastro is None and type(v) is tuple and len(v) == 3 and v[0] == "obj"
                 and len(niveis) == 1 and not self.s.classes[v[1]].base and (num, v[1]) not in self._rapido_1niv):
@@ -309,7 +309,7 @@ class Gravador(object):
                         tag = 1
                     elif (t0 & 0xff) == 0x08 and ((t0 >> 8) & 0x50) != 0x10 and not passos[0][6]:
                         tag = 2
-                self._rapido_1niv[(num, v[1])] = (len(v[2]), passos, descartados, tag, av_c)
+                self._rapido_1niv[(num, v[1])] = (padrao, passos, descartados, tag, av_c)
         tem_origem = bool(v)
         rastro = self.rastro; r = self.r
         campos0 = None

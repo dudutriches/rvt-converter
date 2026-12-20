@@ -102,6 +102,33 @@ class TesteOtimizacoesCirurgicas(unittest.TestCase):
         L24 = objeto.Leitor(e24, b24, adiado=True)
         self.assertEqual(converte.Gravador(e24, e23).raiz(L24.raiz()), struct.pack("<Hi", num23, 456))
 
+    def test_objeto_sintetico_nao_corrompe_cache_de_nomes(self):
+        e_quente = esquema.ler(catalogo.catalogo_2023())
+        e_limpo = esquema.ler(catalogo.catalogo_2023())
+        num_par = e_quente.por_nome["std::pair< ElementId, int >"].num
+        num_item = e_quente.por_nome["ParamBindingTrackingItem"].num
+        num_id = e_quente.por_nome["ElementId"].num
+        num_ident = e_quente.por_nome["Identifier"].num
+
+        def el_id(val):
+            return ("obj", num_id, [("m_id", ("obj", num_ident, [("m_id", struct.pack("<i", val))]))])
+
+        par_padrao = ("obj", num_par, [("first", el_id(1)), ("second", struct.pack("<i", 2))])
+        g_quente = converte.Gravador(e_quente, e_quente)
+        g_quente.objeto(par_padrao, num_par, "")
+        g_quente.objeto(par_padrao, num_item, "")
+
+        sintetico = ("obj", num_par, [
+            ("m_categoryId", el_id(-2000011)),
+            ("m_bindingIds", ("vet", [el_id(42)])),
+        ])
+        g_sint = converte.Gravador(e_quente, e_quente)
+        g_sint.objeto(sintetico, num_item, "")
+        g_ref = converte.Gravador(e_limpo, e_limpo)
+        g_ref.objeto(sintetico, num_item, "")
+        self.assertEqual(bytes(g_sint.out), bytes(g_ref.out))
+        self.assertEqual(bytes(g_sint.out), struct.pack("<iIi", -2000011, 1, 42))
+
     def test_amostras_locais_se_definidas(self):
         pasta = os.environ.get("RVT_AMOSTRAS")
         if not pasta or not os.path.isdir(pasta):
