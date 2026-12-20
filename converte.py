@@ -17,8 +17,6 @@ _PACK_U32 = struct.Struct("<I").pack
 _PACK_Q = struct.Struct("<q").pack
 _MULTI_Q_I = {k: (struct.Struct("<%dq" % k).unpack_from, struct.Struct("<%di" % k).pack) for k in range(2, 17)}
 
-_PLANOS = {}     # (id(e_src), id(e_dst), num_dst, assinatura_niveis) -> (passos, descartados)
-_POS_BASE = {}   # nomes dos campos de um nivel -> posicao do <base> (-1: nao tem)
 _NAO_DADO = object()
 
 RENOMEADOS = {}
@@ -42,6 +40,7 @@ class Gravador(object):
         self.sem_classe = False
         self.descartados = set()
         self._rapido_1niv = e_src.__dict__.setdefault(("_grav_1niv", id(e_dst)), {})
+        self._planos = e_src.__dict__.setdefault(("_planos", id(e_dst)), {})
 
     def aviso(self, chave):
         self.avisos[chave] = self.avisos.get(chave, 0) + 1
@@ -227,7 +226,7 @@ class Gravador(object):
         if self.rastro is None and type(v) is tuple and len(v) == 3 and v[0] == "obj":
             b_num0 = v[1]; cs0 = v[2]
             p1 = self._rapido_1niv.get((num, b_num0))
-            if p1 is not None and len(cs0) == p1[0]:
+            if p1 is not None and len(cs0) == len(p1[0]) and all(k == n for (k, _), n in zip(cs0, p1[0])):
                 tag = p1[3]
                 if tag == 1:
                     b0 = cs0[0][1]
@@ -282,31 +281,31 @@ class Gravador(object):
         while type(b) is tuple and b and b[0] == "obj":
             b_num = b[1]; cs = b[2]
             info = nomes_por_cls.get((b_num, len(cs)))
-            if info is None:
+            if info is None or not all(k == n for (k, _), n in zip(cs, info[1])):
                 nomes = tuple(n for n, _ in cs)
                 pb = (len(nomes) - 1 - nomes[::-1].index("<base>")) if "<base>" in nomes else -1
-                info = (s_classes[b_num].nome, nomes, pb)
-                # So cacheia se os nomes baterem com o padrao da classe (arvores montadas manualmente podem variar)
-                padrao_cls = tuple((["<base>"] if s_classes[b_num].base else []) +
-                                   [nm for nm, tp in s_classes[b_num].campos if not objeto.nao_gravado(tp)])
-                if nomes == padrao_cls:
-                    nomes_por_cls[(b_num, len(cs))] = info
-            cn_s, nomes, pb = info
-            if len(nomes) != len(cs):
-                nomes = tuple(n for n, _ in cs)
-                pb = (len(nomes) - 1 - nomes[::-1].index("<base>")) if "<base>" in nomes else -1
+                cn_s = s_classes[b_num].nome
+                if info is None:
+                    # So cacheia se os nomes baterem com o padrao da classe (arvores montadas manualmente podem variar)
+                    padrao_cls = tuple((["<base>"] if s_classes[b_num].base else []) +
+                                       [nm for nm, tp in s_classes[b_num].campos if not objeto.nao_gravado(tp)])
+                    if nomes == padrao_cls:
+                        nomes_por_cls[(b_num, len(cs))] = (cn_s, nomes, pb)
+            else:
+                cn_s, nomes, pb = info
             niveis.append((cn_s, cs, nomes))
             b = cs[pb][1] if pb >= 0 else None
         if v and niveis and niveis[0][0] != c.nome and regras.CLASSES_TROCADAS.get(niveis[0][0]) != c.nome:
             self.aviso("classe %s gravada como %s" % (niveis[0][0], c.nome))
-        chave = (id(self.s), id(self.d), num, tuple((n, ns) for n, _, ns in niveis))
-        plano = _PLANOS.get(chave)
+        chave = (num, tuple((n, ns) for n, _, ns in niveis))
+        plano = self._planos.get(chave)
         if plano is None:
-            plano = _PLANOS[chave] = self._plano(c, niveis)
+            plano = self._planos[chave] = self._plano(c, niveis)
         passos, descartados = plano
-        if (self.rastro is None and type(v) is tuple and len(v) == 3 and v[0] == "obj"
+        info_0 = nomes_por_cls.get((v[1], len(v[2]))) if (type(v) is tuple and len(v) == 3 and v[0] == "obj") else None
+        if (self.rastro is None and info_0 is not None
                 and len(niveis) == 1 and not s_classes[v[1]].base
-                and (v[1], len(v[2])) in nomes_por_cls and (num, v[1]) not in self._rapido_1niv):
+                and niveis[0][2] == info_0[1] and (num, v[1]) not in self._rapido_1niv):
             av_c = ("classe %s gravada como %s" % (niveis[0][0], c.nome)
                     if niveis[0][0] != c.nome and regras.CLASSES_TROCADAS.get(niveis[0][0]) != c.nome else None)
             tag = 0
@@ -316,7 +315,7 @@ class Gravador(object):
                     tag = 1
                 elif (t0 & 0xff) == 0x08 and ((t0 >> 8) & 0x50) != 0x10 and not passos[0][6]:
                     tag = 2
-            self._rapido_1niv[(num, v[1])] = (len(v[2]), passos, descartados, tag, av_c)
+            self._rapido_1niv[(num, v[1])] = (niveis[0][2], passos, descartados, tag, av_c)
         tem_origem = bool(v)
         rastro = self.rastro; r = self.r
         campos0 = None
@@ -641,10 +640,7 @@ def _compilar_transcodificador(ea, eb):
         kd = td[0] & 0xff; fd = (td[0] >> 8) & 0xff
 
         if renomeado:
-            # Adaptacoes binarias diretas sem mudanca nos bytes (2025+: XYZ -> 3 doubles; int64 -> LongPair)
-            if kd == 0x07 and (fd & 0x50) == 0x10 and td[1] == 3 and ks == 0x0e and (fs & 0x0f) == 0:
-                if ea.classes[ts[-1]].nome == "XYZ":
-                    return ([24], {})
+            # Adaptacao binaria direta sem mudanca nos bytes (2025+: int64 -> LongPair)
             if kd == 0x0e and (fd & 0x0f) == 0 and eb.classes[td[-1]].nome == "LongPair" and ks == 0x0b and not (fs & 0x50):
                 return ([8], {})
 
@@ -875,9 +871,6 @@ def _compilar_transcodificador(ea, eb):
                 if renomeado and (cn, nm) in regras.ADAPTA:
                     pares[chave] = None; return None
                 alvo_r = mapa_pos_leitura[(i_niv, pos_niv)]
-                if alvo_r < prox_leitura:
-                    # Campos reordenados entre versoes -> usa AST
-                    pares[chave] = None; return None
                 while prox_leitura < alvo_r:
                     u_cls, u_nm, u_t = campos_leitura[prox_leitura]
                     sk = skip_ops_valor(u_t)

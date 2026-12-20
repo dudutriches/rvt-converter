@@ -11,9 +11,6 @@ import rfa_io, esquema, objeto, converte, regras, catalogo
 
 PADRAO_TRABALHADORES = min(max((os.cpu_count() or 4) // 2, 2), 12)
 LIMIAR_PARALELO = 25000
-# classe com poucos registros mas muitos bytes (GElement: ~28 mil registros, ~600 MB num projeto de 419 MB)
-# tambem vai para o pool; contando so registros ela rodava sozinha no processo principal
-LIMIAR_BYTES_PARALELO = 4 << 20
 _WORKER_CTX = None
 
 
@@ -332,7 +329,7 @@ class Conversao(object):
         import particao
         self.partes = collections.OrderedDict()
         lidos = {}
-        nomes = sorted(k for k in self.S if k.startswith("Partitions/"))
+        nomes = sorted((k for k in self.S if k.startswith("Partitions/")), key=lambda k: int(k.split("/")[1]))
         for i, nome in enumerate(nomes):
             avisar(0.20 + 0.04 * i / len(nomes), "descompactando")
             lidos[nome] = particao.ler(self.S[nome], self.ea)
@@ -353,7 +350,7 @@ class Conversao(object):
             except Exception:
                 pool = None
         try:
-            for nome in sorted(lidos):
+            for nome in nomes:
                 raw = self.S[nome]
                 itens, resto = lidos[nome]
                 self.partes[nome] = (raw[:particao.PREFIXO], resto, self._particao(itens, largura_origem, pool))
@@ -495,50 +492,16 @@ class Conversao(object):
                         k_av = "elemento removido (classe %s)" % nm
                         self.avisos[k_av] = self.avisos.get(k_av, 0) + 1
             r.removidos = fora
-            lote = self._doc_no_pool(pool, brutos, fora, r, medidor) if pool is not None else None
+            lote = None
+            if pool is not None:
+                tot_regs = sum(1 for regs in brutos.values() for e, _ in regs if e not in fora)
+                tot_bytes = sum(len(c) for regs in brutos.values() for e, c in regs if c and e not in fora)
+                if tot_regs >= 256 or tot_bytes >= 262144:
+                    lote = self._doc_no_pool(pool, brutos, fora, r, medidor)
             if lote is not None:
                 novos = lote
             for cl in (() if lote is not None else sorted(brutos)):
                 regs_cl = brutos[cl]
-                if pool is not None and (len(regs_cl) >= max(self.limiar_paralelo // 4, 4) or
-                                         sum(len(c) for _, c in regs_cl if c) >= LIMIAR_BYTES_PARALELO):
-                    pendentes = []
-                    tot_b = 0
-                    for eid, corpo in regs_cl:
-                        if eid in fora:
-                            if corpo and cl != 101:
-                                medidor.soma(len(corpo))
-                            continue
-                        pendentes.append((eid, corpo))
-                        if corpo:
-                            tot_b += len(corpo)
-                    alvo_b = max(tot_b // (self.trabalhadores * 3), 32768)
-                    fatias = []
-                    atual = []; acum = 0
-                    for par_ec in pendentes:
-                        atual.append(par_ec)
-                        acum += len(par_ec[1]) if par_ec[1] else 16
-                        if acum >= alvo_b:
-                            fatias.append((r.principal, fora, atual))
-                            atual = []; acum = 0
-                    if atual:
-                        fatias.append((r.principal, fora, atual))
-                    lista = []
-                    for lst_f, fora_f, av_f, desc_f, blidos, rem_f in pool.map(_converter_fatia_particao, fatias):
-                        if cl != 101 and blidos:
-                            medidor.soma(blidos)
-                        lista.extend(lst_f)
-                        if fora_f:
-                            fora.update(fora_f)
-                        if rem_f:
-                            fora.update(rem_f)
-                        for k_av, v_av in av_f.items():
-                            self.avisos[k_av] = self.avisos.get(k_av, 0) + v_av
-                        if desc_f:
-                            r.desconhecidos.update(desc_f)
-                    novos[cl] = lista
-                    r.removidos = fora
-                    continue
                 lista = []
                 for eid, corpo in regs_cl:
                     if corpo and cl != 101:
@@ -857,9 +820,9 @@ def conferir_entrada(entrada):
     return ano
 
 
-def converter_arquivo(entrada, saida):
+def converter_arquivo(entrada, saida, trabalhadores=None):
     conferir_entrada(entrada)
-    c = Conversao(entrada)
+    c = Conversao(entrada, trabalhadores=trabalhadores)
     streams = c.converter()
     avisar(0.98, "gravando")
     rfa_io.gravar_streams(entrada, saida, streams)

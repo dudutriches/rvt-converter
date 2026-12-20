@@ -214,6 +214,104 @@ class TesteOtimizacoesCirurgicas(unittest.TestCase):
         self.assertEqual(r.desconhecidos, {"d"})
         self.assertIsNone(c._doc_no_pool(PoolFalso({99}), brutos, {3}, r, med))
 
+    def test_particao_fallback_sequencial_e_limiar_doc_pequeno(self):
+        import particao
+        esq = catalogo.esquema_2023()
+        num_ep = esq.por_nome["ElementParents"].num
+        marc = particao.Item("marcador", nome="ContentMarker",
+                             arv=("raiz", 0, ("obj", 0, [("m_oContentKey", ("nulo",))])))
+
+        def fazer_itens(n):
+            regs = [(i + 1, struct.pack("<HIiIIIIIIIB", num_ep, 1, 999, 0, 0, 0, 0, 0, 0, 0, 1)) for i in range(n)]
+            dados = particao.monta_blocos(regs, 102, 4)[0][2]
+            return [marc,
+                    particao.Item("marcador", nome="SegmentMarker", campos=(4, n, 0, len(dados))),
+                    particao.Item("bloco", classe=102, dados=dados)]
+
+        class PoolEspiao(object):
+            def __init__(self):
+                self.chamadas = 0
+            def map(self, fn, fatias):
+                self.chamadas += 1
+                return [([(e, c) for e, c in f[2]], set(), {}, [], 0, {999}) for f in fatias]
+
+        def nova_conv():
+            c = object.__new__(conversor.Conversao)
+            c.ea = esq; c.eb = esq; c.trabalhadores = 2; c.limiar_paralelo = 4
+            c.avisos = {}; c.docs = [regras.Regras()]; c.chaves = []
+            c.medidor = conversor.Medidor(1, 0, 0, "")
+            return c
+
+        # Documento pequeno (< 256 registros e < 256 KiB): nao vai para o pool
+        pool_peq = PoolEspiao()
+        saida_peq = nova_conv()._particao(fazer_itens(10), 4, pool=pool_peq)
+        self.assertEqual(pool_peq.chamadas, 0)
+        self.assertEqual(len(saida_peq[0]["tipos"][102]), 10)
+
+        # Documento grande (>= 256 registros) com remocao nova no worker: cai em sequencia sem 2a chamada ao pool
+        pool_grd = PoolEspiao()
+        saida_grd = nova_conv()._particao(fazer_itens(260), 4, pool=pool_grd)
+        self.assertEqual(pool_grd.chamadas, 1)
+        self.assertEqual(len(saida_grd[0]["tipos"][102]), 260)
+
+    def test_objeto_sintetico_nao_corrompe_cache_de_nomes(self):
+        e_quente = esquema.ler(catalogo.catalogo_2023())
+        e_limpo = esquema.ler(catalogo.catalogo_2023())
+        num_par = e_quente.por_nome["std::pair< ElementId, int >"].num
+        num_item = e_quente.por_nome["ParamBindingTrackingItem"].num
+        num_id = e_quente.por_nome["ElementId"].num
+        num_ident = e_quente.por_nome["Identifier"].num
+
+        def el_id(val):
+            return ("obj", num_id, [("m_id", ("obj", num_ident, [("m_id", struct.pack("<i", val))]))])
+
+        # Aquece nomes_por_cls e _rapido_1niv com o par padrao (first, second)
+        par_padrao = ("obj", num_par, [("first", el_id(1)), ("second", struct.pack("<i", 2))])
+        g_quente = converte.Gravador(e_quente, e_quente)
+        g_quente.objeto(par_padrao, num_par, "")
+        g_quente.objeto(par_padrao, num_item, "")
+
+        # Agora grava um objeto sintetico reutilizando num_par com os campos de ParamBindingTrackingItem
+        sintetico = ("obj", num_par, [
+            ("m_categoryId", el_id(-2000011)),
+            ("m_bindingIds", ("vet", [el_id(42)])),
+        ])
+        g_sint = converte.Gravador(e_quente, e_quente)
+        g_sint.objeto(sintetico, num_item, "")
+        g_ref = converte.Gravador(e_limpo, e_limpo)
+        g_ref.objeto(sintetico, num_item, "")
+        self.assertEqual(bytes(g_sint.out), bytes(g_ref.out))
+        self.assertEqual(bytes(g_sint.out), struct.pack("<iIi", -2000011, 1, 42))
+
+    def test_cache_catalogo_2023_ignora_arquivo_truncado(self):
+        cache_ant = dict(catalogo._CACHE)
+        arq_ant = catalogo.CACHE_BIN_2023
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                arq = os.path.join(tmp, ".catalogo_2023.bin")
+                catalogo.CACHE_BIN_2023 = arq
+                catalogo._CACHE.clear()
+                gz1 = catalogo.catalogo_2023_gz()
+                raw1 = catalogo.catalogo_2023()
+                with open(arq, "rb") as f:
+                    blob = f.read()
+                self.assertTrue(blob.startswith(b"RC23"))
+                # Trunca o arquivo em disco e forca recarregamento
+                with open(arq, "wb") as f:
+                    f.write(blob[:-100])
+                catalogo._CACHE.clear()
+                gz2 = catalogo.catalogo_2023_gz()
+                raw2 = catalogo.catalogo_2023()
+                descomp, usados = rfa_io.gunzip_em(gz2, 0)
+                self.assertEqual(usados, len(gz2))
+                self.assertEqual(descomp, raw2)
+                self.assertEqual(gz2, gz1)
+                self.assertEqual(raw2, raw1)
+        finally:
+            catalogo.CACHE_BIN_2023 = arq_ant
+            catalogo._CACHE.clear()
+            catalogo._CACHE.update(cache_ant)
+
     def test_campo_descartado_com_classe_recursiva_nao_estoura_pilha(self):
         # 2026+: campo so da origem que e lista de objetos embutidos de uma classe que contem a si mesma (arvore)
         import json

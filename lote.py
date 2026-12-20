@@ -100,7 +100,7 @@ def um_arquivo(entrada, saida):
         b = S["BasicFileInfo"]
         m = re.search(r"Format: (\d{4})", b.decode("utf-16-le", "ignore") + b[1:].decode("utf-16-le", "ignore"))
         r["versao"] = m.group(1) if m else "?"
-        c = conversor.converter_arquivo(entrada, saida)
+        c = conversor.converter_arquivo(entrada, saida, trabalhadores=1)
         r["avisos"] = c.avisos
     except Exception as e:
         r["etapa"] = "conversao"

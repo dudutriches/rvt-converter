@@ -140,15 +140,15 @@ def _carregar_2023():
     if "2023" in _CACHE:
         return
     st = os.stat(JSON_2023)
-    assinatura = struct.pack("<QQ", int(st.st_mtime_ns), int(st.st_size))
+    cab = b"RC23" + struct.pack("<QQ", int(st.st_mtime_ns), int(st.st_size))
     try:
         with open(CACHE_BIN_2023, "rb") as f:
             blob = f.read()
-        if len(blob) > 20 and blob[:16] == assinatura:
-            n_raw = struct.unpack_from("<I", blob, 16)[0]
-            if 20 + n_raw < len(blob):
-                _CACHE["2023"] = blob[20:20 + n_raw]
-                _CACHE["2023_gz"] = blob[20 + n_raw:]
+        if len(blob) >= 28 and blob[:20] == cab:
+            n_raw, n_gz = struct.unpack_from("<II", blob, 20)
+            if len(blob) == 28 + n_raw + n_gz:
+                _CACHE["2023"] = blob[28:28 + n_raw]
+                _CACHE["2023_gz"] = blob[28 + n_raw:]
                 return
     except OSError:
         pass
@@ -158,11 +158,16 @@ def _carregar_2023():
     gz = rfa_io.gzip_revit(raw)
     _CACHE["2023"] = raw
     _CACHE["2023_gz"] = gz
+    tmp = "%s.%d.%d.tmp" % (CACHE_BIN_2023, os.getpid(), id(gz))
     try:
-        with open(CACHE_BIN_2023, "wb") as f:
-            f.write(assinatura + struct.pack("<I", len(raw)) + raw + gz)
+        with open(tmp, "wb") as f:
+            f.write(cab + struct.pack("<II", len(raw), len(gz)) + raw + gz)
+        os.replace(tmp, CACHE_BIN_2023)
     except OSError:
-        pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def catalogo_2023():
